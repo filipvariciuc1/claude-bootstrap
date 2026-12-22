@@ -5,7 +5,8 @@
 # Every time: adds whatever is missing of Python, vault, routine-picker, astryx, REA and the routine viewer scripts. Safe to re-run.
 # Vault secrets are locked to one Windows login, so they never travel: a new PC starts with an empty vault.
 & {
-  function Refresh-Path { $env:Path = [Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [Environment]::GetEnvironmentVariable('Path','User') }
+  function Refresh-Path { $env:Path = [Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [Environment]::GetEnvironmentVariable('Path','User') + ';' + $env:Path }
+  Refresh-Path   # this window may be older than what an earlier run installed
   # copies only if the target is missing, or older and different
   function Copy-Newer($from, $to) {
     if (-not (Test-Path $from)) { return }
@@ -52,6 +53,11 @@
     # get only the newest sync.ps1 first. Never a full pull here: sync.ps1 mirrors this PC over the repo folder before
     # it merges, so anything already pulled would be put back to this PC's old copy and pushed.
     if (-not (git -C $dest status --porcelain)) { git -C $dest fetch -q origin main; git -C $dest checkout -q origin/main -- sync.ps1 }
+    # sync.ps1 commits, which fails on a PC where git has no name and email yet (set for this one repo only)
+    if (-not (git -C $dest config user.email)) {
+      $login = gh api user --jq .login; $id = gh api user --jq .id
+      git -C $dest config user.name $login; git -C $dest config user.email "$id+$login@users.noreply.github.com"
+    }
     # the routine viewer scripts live in .claude\tools, which sync.ps1 does not cover: this PC's newer copy goes up with the sync
     foreach ($n in $routineScripts) { Copy-Newer "$env:USERPROFILE\.claude\tools\$n" "$dest\claude-tools\$n" }
     powershell -NoProfile -ExecutionPolicy Bypass -File "$dest\sync.ps1"
