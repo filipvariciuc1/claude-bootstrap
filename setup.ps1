@@ -75,7 +75,14 @@
     Copy-Newer "$dest\claude-tools\$n" "$env:USERPROFILE\.claude\tools\$n"
     if (-not (Test-Path "$env:USERPROFILE\.claude\tools\$n")) { $missing += "$n (run this command once on the PC that has it, then again here)" }
   }
-  # run it, do not just look for it: Windows has a fake python.exe that only opens the Store
+  # Windows has a fake python.exe that only opens the Store, and Claude's shell finds it before the real one. Turn it off
+  # (same as Settings > App execution aliases). A Python really installed from the Store answers --version, so it stays.
+  foreach ($n in 'python.exe','python3.exe') {
+    $alias = Get-Item "$env:LOCALAPPDATA\Microsoft\WindowsApps\$n" -Force -ErrorAction SilentlyContinue
+    if (-not $alias -or $alias.Length -ne 0) { continue }
+    cmd /c "`"$($alias.FullName)`" --version >nul 2>&1"
+    if ($LASTEXITCODE -ne 0) { Remove-Item $alias.FullName -Force -ErrorAction SilentlyContinue }
+  }
   cmd /c "python --version >nul 2>&1"
   if ($LASTEXITCODE -ne 0) {
     winget install -e --id Python.Python.3.13 --accept-source-agreements --accept-package-agreements; Refresh-Path
