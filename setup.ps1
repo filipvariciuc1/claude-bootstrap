@@ -2,8 +2,21 @@
 #   irm https://raw.githubusercontent.com/filipvariciuc1/claude-bootstrap/main/setup.ps1 | iex
 # First time: installs Git + GitHub CLI + Node.js, links C:\Users\Filip to this account's folder if needed, signs in to GitHub, clones the private claude-config repo, pulls only.
 # After that: full sync (sends this PC's changes up, brings everyone else's down).
+# Every time: adds whatever is missing of Python, vault, routine-picker, astryx, REA and the routine viewer scripts. Safe to re-run.
+# Vault secrets are locked to one Windows login, so they never travel: a new PC starts with an empty vault.
 & {
   function Refresh-Path { $env:Path = [Environment]::GetEnvironmentVariable('Path','Machine') + ';' + [Environment]::GetEnvironmentVariable('Path','User') }
+  # copies only if the target is missing, or older and different
+  function Copy-Newer($from, $to) {
+    if (-not (Test-Path $from)) { return }
+    if (Test-Path $to) {
+      if ((Get-Item $from).LastWriteTimeUtc -le (Get-Item $to).LastWriteTimeUtc) { return }
+      if ((Get-FileHash $from).Hash -eq (Get-FileHash $to).Hash) { return }
+    }
+    New-Item -ItemType Directory -Force (Split-Path $to) | Out-Null
+    Copy-Item $from $to -Force
+  }
+  $routineScripts = 'routine-watch.py','routine-dash.py'
   if (-not (Get-Command git -ErrorAction SilentlyContinue)) { winget install -e --id Git.Git --accept-source-agreements --accept-package-agreements; Refresh-Path }
   if (-not (Get-Command gh -ErrorAction SilentlyContinue)) { winget install -e --id GitHub.cli --accept-source-agreements --accept-package-agreements; Refresh-Path }
   # The synced hooks run on Node and point at C:\Users\Filip. Without both, they block every shell command in Claude,
@@ -36,8 +49,11 @@
   }
   gh auth setup-git
   if (Test-Path "$dest\.git") {
-    # get the newest sync.ps1 first (only if clean; sync.ps1 itself commits and pulls)
-    if (-not (git -C $dest status --porcelain)) { git -C $dest pull --rebase -q origin main }
+    # get only the newest sync.ps1 first. Never a full pull here: sync.ps1 mirrors this PC over the repo folder before
+    # it merges, so anything already pulled would be put back to this PC's old copy and pushed.
+    if (-not (git -C $dest status --porcelain)) { git -C $dest fetch -q origin main; git -C $dest checkout -q origin/main -- sync.ps1 }
+    # the routine viewer scripts live in .claude\tools, which sync.ps1 does not cover: this PC's newer copy goes up with the sync
+    foreach ($n in $routineScripts) { Copy-Newer "$env:USERPROFILE\.claude\tools\$n" "$dest\claude-tools\$n" }
     powershell -NoProfile -ExecutionPolicy Bypass -File "$dest\sync.ps1"
   } else {
     New-Item -ItemType Directory -Force (Split-Path $dest) | Out-Null
@@ -46,5 +62,49 @@
     powershell -NoProfile -ExecutionPolicy Bypass -File "$dest\sync.ps1" -Bootstrap
   }
   if ($LASTEXITCODE -ne 0) { Write-Host 'Sync hit a problem (see above).'; return }
+
+  # Tools the skills and mods use. Each step runs only if the tool is missing, and a failure never stops the rest.
+  $missing = @()
+  foreach ($n in $routineScripts) {
+    Copy-Newer "$dest\claude-tools\$n" "$env:USERPROFILE\.claude\tools\$n"
+    if (-not (Test-Path "$env:USERPROFILE\.claude\tools\$n")) { $missing += "$n (run this command once on the PC that has it, then again here)" }
+  }
+  # run it, do not just look for it: Windows has a fake python.exe that only opens the Store
+  cmd /c "python --version >nul 2>&1"
+  if ($LASTEXITCODE -ne 0) {
+    winget install -e --id Python.Python.3.13 --accept-source-agreements --accept-package-agreements; Refresh-Path
+    cmd /c "python --version >nul 2>&1"
+    if ($LASTEXITCODE -ne 0) { $missing += 'Python' }
+  }
+  # vault and routine-picker come from the private tools repo; a tool folder that is already here is left alone
+  $toolsDir = 'C:\dev\tools'
+  $want = @('vault','routine-picker' | Where-Object { -not (Test-Path "$toolsDir\$_") })
+  if ($want) {
+    $tmp = Join-Path ([IO.Path]::GetTempPath()) "claude-tools-$PID"
+    gh repo clone filipvariciuc1/tools $tmp -- --depth 1 -q
+    foreach ($t in $want) {
+      if (Test-Path "$tmp\$t") { New-Item -ItemType Directory -Force $toolsDir | Out-Null; Copy-Item "$tmp\$t" "$toolsDir\$t" -Recurse } else { $missing += $t }
+    }
+    if (Test-Path $tmp) { Remove-Item $tmp -Recurse -Force }
+  }
+  # lets Git Bash find it as plain "vault" (~/bin is on its PATH)
+  $shim = "$env:USERPROFILE\bin\vault"
+  if ((Test-Path "$toolsDir\vault\vault.py") -and -not (Test-Path $shim)) {
+    New-Item -ItemType Directory -Force (Split-Path $shim) | Out-Null
+    [IO.File]::WriteAllText($shim, "#!/bin/sh`nexec python `"$($toolsDir.Replace('\','/'))/vault/vault.py`" `"`$@`"`n")
+  }
+  # npm.cmd / rea.cmd, not npm / rea: the .ps1 versions are blocked by the default script policy
+  if (-not (Get-Command astryx -ErrorAction SilentlyContinue)) {
+    npm.cmd install -g --ignore-scripts '@astryxdesign/cli'
+    if ($LASTEXITCODE -ne 0) { $missing += 'astryx' }
+  }
+  # REA: version pinned by skill reverse-engineer-anything. --no-skill keeps the synced skill from being replaced.
+  $cj = "$env:USERPROFILE\.claude.json"
+  if (-not ((Test-Path $cj) -and (Select-String -Path $cj -Pattern 'rea\.mjs|rea-agents@' -Quiet))) {
+    npm.cmd install -g --ignore-scripts 'rea-agents@6.3.0'
+    if ($LASTEXITCODE -eq 0) { rea.cmd setup --client claude_code --no-skill --yes | Out-Null }
+    if ($LASTEXITCODE -ne 0) { $missing += 'REA' }
+  }
+  $missing | ForEach-Object { Write-Host "STILL MISSING: $_" }
   Write-Host 'READY: Claude memory, CLAUDE.md, skills, rules, hooks and mods are in place. Restart Claude to load them.'
 }
